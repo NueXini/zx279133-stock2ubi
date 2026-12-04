@@ -156,9 +156,16 @@ mtd3: zz 00020000 \"b\"\n";
     fn vendor_table_is_contiguous_and_covers_the_flash() {
         let mut cursor = 0u64;
         for (label, offset, size) in VENDOR_LAYOUT {
-            assert_eq!(*offset, cursor, "{label} does not follow the previous partition");
+            assert_eq!(
+                *offset, cursor,
+                "{label} does not follow the previous partition"
+            );
             assert_eq!(*offset % 0x2_0000, 0, "{label} is not eraseblock aligned");
-            assert_eq!(*size % 0x2_0000, 0, "{label} size is not eraseblock aligned");
+            assert_eq!(
+                *size % 0x2_0000,
+                0,
+                "{label} size is not eraseblock aligned"
+            );
             cursor += *size;
         }
         assert_eq!(cursor, 0x1000_0000);

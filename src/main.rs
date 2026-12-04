@@ -116,8 +116,7 @@ mod linux_app {
     async fn list_partitions() -> Response {
         match mtd::discover_partitions() {
             Ok(partitions) => {
-                let body: Vec<ApiPartition> =
-                    partitions.iter().map(ApiPartition::new).collect();
+                let body: Vec<ApiPartition> = partitions.iter().map(ApiPartition::new).collect();
                 let mut response = Json(body).into_response();
                 no_store(&mut response);
                 response
