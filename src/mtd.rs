@@ -1,10 +1,36 @@
-use std::fs::{self, File, OpenOptions};
+//! Read-only MTD partition discovery for the stock ZX279133 system.
+//!
+//! The stock Skyworth kernel (4.19.136+) does not export a per-partition
+//! `offset` sysfs attribute, so the SK-D840N vendor layout supplies physical
+//! offsets for display. Backups read `/proc/mtd` sizes straight from the MTD
+//! device, so a wrong or missing offset never changes the backed-up bytes.
+
+use std::fs;
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone)]
+/// Vendor SPI-NAND layout of the Skyworth SK-D840N, copied from the factory
+/// `mtdparts` environment variable: (label, physical offset, size).
+///
+/// Total is 256 MiB (`spi-nand0:262144k@0x0(whole)`).
+const VENDOR_LAYOUT: &[(&str, u64, u64)] = &[
+    ("boot", 0x000_0000, 0x020_0000),
+    ("kernel0", 0x020_0000, 0x200_0000),
+    ("kernel1", 0x220_0000, 0x200_0000),
+    ("others", 0x420_0000, 0x060_0000),
+    ("parameter tags", 0x480_0000, 0x040_0000),
+    ("usercfg", 0x4c0_0000, 0x080_0000),
+    ("middleware", 0x540_0000, 0x040_0000),
+    ("wlan", 0x580_0000, 0x040_0000),
+    ("phoneapp0", 0x5c0_0000, 0x020_0000),
+    ("phoneapp1", 0x5e0_0000, 0x020_0000),
+    ("osgi0", 0x600_0000, 0x1e0_0000),
+    ("osgi1", 0x7e0_0000, 0x1e0_0000),
+    ("plugin_data", 0x9c0_0000, 0x600_0000),
+    ("awifi", 0xfc0_0000, 0x040_0000),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Partition {
     pub index: u32,
     pub name: String,
@@ -14,50 +40,43 @@ pub struct Partition {
     pub path: PathBuf,
 }
 
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
-struct MtdInfoUser {
-    type_: u8,
-    _padding: [u8; 3],
-    flags: u32,
-    size: u32,
-    erase_size: u32,
-    write_size: u32,
-    oob_size: u32,
-    _padding2: u64,
+/// Parse one `/proc/mtd` line: `mtd0: 00200000 00020000 "boot"`. The label may
+/// contain spaces (`"parameter tags"`).
+fn parse_line(line: &str) -> Option<Partition> {
+    let (device, rest) = line.split_once(':')?;
+    let index: u32 = device.trim().strip_prefix("mtd")?.parse().ok()?;
+    let mut fields = rest.split_whitespace();
+    let size = u64::from_str_radix(fields.next()?, 16).ok()?;
+    let erase_size = u64::from_str_radix(fields.next()?, 16).ok()?;
+    let name = fields
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches('"')
+        .to_string();
+    Some(Partition {
+        index,
+        name,
+        size,
+        erase_size,
+        offset: None,
+        path: PathBuf::from(format!("/dev/mtd{index}")),
+    })
 }
 
-#[derive(Debug)]
-pub struct MtdDevice {
-    pub partition: Partition,
-    raw: File,
-    block: File,
-    pub write_size: u64,
-    pub erase_size: u64,
+/// Parse `/proc/mtd` (the first line is a header).
+pub fn parse_proc_mtd(contents: &str) -> Vec<Partition> {
+    let mut partitions: Vec<Partition> = contents.lines().skip(1).filter_map(parse_line).collect();
+    partitions.sort_by_key(|partition| partition.index);
+    partitions
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct BlockTarget {
-    pub device_index: usize,
-    pub relative_offset: u64,
-    pub physical_offset: u64,
-}
-
-const IOC_NRBITS: u64 = 8;
-const IOC_TYPEBITS: u64 = 8;
-const IOC_SIZEBITS: u64 = 14;
-const IOC_NRSHIFT: u64 = 0;
-const IOC_TYPESHIFT: u64 = IOC_NRSHIFT + IOC_NRBITS;
-const IOC_SIZESHIFT: u64 = IOC_TYPESHIFT + IOC_TYPEBITS;
-const IOC_DIRSHIFT: u64 = IOC_SIZESHIFT + IOC_SIZEBITS;
-const IOC_WRITE: u64 = 1;
-const IOC_READ: u64 = 2;
-
-fn ioctl_number(direction: u64, command: u8, size: usize) -> libc::Ioctl {
-    ((direction << IOC_DIRSHIFT)
-        | ((b'M' as u64) << IOC_TYPESHIFT)
-        | ((command as u64) << IOC_NRSHIFT)
-        | ((size as u64) << IOC_SIZESHIFT)) as libc::Ioctl
+/// Offset from the vendor table, but only when the reported size still matches
+/// the recorded layout: a different partition table must not borrow these.
+pub fn vendor_offset(name: &str, size: u64) -> Option<u64> {
+    VENDOR_LAYOUT
+        .iter()
+        .find(|(label, _, length)| *label == name && *length == size)
+        .map(|(_, offset, _)| *offset)
 }
 
 fn parse_number(text: &str) -> Option<u64> {
@@ -69,7 +88,7 @@ fn parse_number(text: &str) -> Option<u64> {
     }
 }
 
-fn read_partition_offset(index: u32) -> Option<u64> {
+fn read_sysfs_offset(index: u32) -> Option<u64> {
     let path = format!("/sys/class/mtd/mtd{index}/offset");
     fs::read_to_string(path)
         .ok()
@@ -77,250 +96,79 @@ fn read_partition_offset(index: u32) -> Option<u64> {
         .or_else(|| (index == 0).then_some(0))
 }
 
-/// Combine `/proc/mtd` geometry with sysfs offsets on a shared NAND address axis.
-pub fn discover_partitions() -> io::Result<Vec<Partition>> {
-    let proc_mtd = fs::read_to_string("/proc/mtd")?;
-    let mut partitions = Vec::new();
-
-    for line in proc_mtd.lines().skip(1) {
-        let Some((device, rest)) = line.split_once(':') else {
-            continue;
-        };
-        let Some(index) = device.strip_prefix("mtd").and_then(|v| v.parse().ok()) else {
-            continue;
-        };
-        let mut fields = rest.split_whitespace();
-        let Some(size) = fields.next().and_then(|v| u64::from_str_radix(v, 16).ok()) else {
-            continue;
-        };
-        let Some(erase_size) = fields.next().and_then(|v| u64::from_str_radix(v, 16).ok()) else {
-            continue;
-        };
-        let name = fields
-            .collect::<Vec<_>>()
-            .join(" ")
-            .trim_matches('"')
-            .to_string();
-        let path = PathBuf::from(format!("/dev/mtd{index}"));
-        partitions.push(Partition {
-            index,
-            name,
-            size,
-            erase_size,
-            offset: read_partition_offset(index),
-            path,
-        });
+/// Prefer the MTD character device; some stock images only expose mtdblock.
+fn device_path(index: u32) -> PathBuf {
+    let character = PathBuf::from(format!("/dev/mtd{index}"));
+    if character.exists() {
+        return character;
     }
+    let block = PathBuf::from(format!("/dev/mtdblock{index}"));
+    if block.exists() {
+        return block;
+    }
+    character
+}
 
-    partitions.sort_by_key(|partition| partition.index);
+pub fn discover_partitions() -> io::Result<Vec<Partition>> {
+    let contents = fs::read_to_string("/proc/mtd")?;
+    let mut partitions = parse_proc_mtd(&contents);
+    for partition in &mut partitions {
+        let offset = read_sysfs_offset(partition.index)
+            .or_else(|| vendor_offset(&partition.name, partition.size));
+        partition.path = device_path(partition.index);
+        partition.offset = offset;
+    }
     Ok(partitions)
 }
 
-impl MtdDevice {
-    pub fn open(partition: Partition) -> io::Result<Self> {
-        let raw = File::open(&partition.path)?;
-        let block = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(format!("/dev/mtdblock{}", partition.index))?;
-        let mut info = MtdInfoUser::default();
-        let request = ioctl_number(IOC_READ, 1, std::mem::size_of::<MtdInfoUser>());
-        let result = unsafe { libc::ioctl(raw.as_raw_fd(), request, &mut info) };
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if info.erase_size == 0 || info.write_size == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "MTD reported invalid page or eraseblock geometry",
-            ));
-        }
-        Ok(Self {
-            partition,
-            raw,
-            block,
-            write_size: u64::from(info.write_size),
-            erase_size: u64::from(info.erase_size),
-        })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "dev:    size   erasesize  name\n\
+mtd0: 00200000 00020000 \"boot\"\n\
+mtd2: 02000000 00020000 \"kernel0\"\n\
+mtd5: 00400000 00020000 \"parameter tags\"\n";
+
+    const MALFORMED: &str = "dev: size erasesize name\n\
+mtdX: 1 2 \"a\"\n\
+mtd3: zz 00020000 \"b\"\n";
+
+    #[test]
+    fn parses_labels_and_geometry() {
+        let partitions = parse_proc_mtd(SAMPLE);
+        assert_eq!(partitions.len(), 3);
+        assert_eq!(partitions[0].index, 0);
+        assert_eq!(partitions[0].name, "boot");
+        assert_eq!(partitions[0].size, 0x20_0000);
+        assert_eq!(partitions[0].erase_size, 0x2_0000);
+        assert_eq!(partitions[1].name, "kernel0");
+        assert_eq!(partitions[2].name, "parameter tags");
+        assert_eq!(partitions[2].path, PathBuf::from("/dev/mtd5"));
     }
 
-    pub fn write_target(&self) -> String {
-        format!("/dev/mtdblock{}", self.partition.index)
+    #[test]
+    fn skips_malformed_lines() {
+        assert!(parse_proc_mtd(MALFORMED).is_empty());
     }
 
-    pub fn read_exact_at(&self, offset: u64, data: &mut [u8]) -> io::Result<()> {
-        let mut done = 0;
-        while done < data.len() {
-            let count = self.raw.read_at(&mut data[done..], offset + done as u64)?;
-            if count == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "MTD read ended early",
-                ));
-            }
-            done += count;
+    #[test]
+    fn vendor_table_is_contiguous_and_covers_the_flash() {
+        let mut cursor = 0u64;
+        for (label, offset, size) in VENDOR_LAYOUT {
+            assert_eq!(*offset, cursor, "{label} does not follow the previous partition");
+            assert_eq!(*offset % 0x2_0000, 0, "{label} is not eraseblock aligned");
+            assert_eq!(*size % 0x2_0000, 0, "{label} size is not eraseblock aligned");
+            cursor += *size;
         }
-        Ok(())
+        assert_eq!(cursor, 0x1000_0000);
     }
 
-    fn write_all_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        let mut done = 0;
-        while done < data.len() {
-            let count = self.block.write_at(&data[done..], offset + done as u64)?;
-            if count == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "MTD write returned zero bytes",
-                ));
-            }
-            done += count;
-        }
-        Ok(())
+    #[test]
+    fn vendor_offset_requires_a_matching_size() {
+        assert_eq!(vendor_offset("kernel0", 0x200_0000), Some(0x020_0000));
+        assert_eq!(vendor_offset("kernel0", 0x100_0000), None);
+        assert_eq!(vendor_offset("ubi", 0x200_0000), None);
+        assert_eq!(vendor_offset("parameter tags", 0x40_0000), Some(0x480_0000));
     }
-
-    pub fn is_bad(&self, offset: u64) -> io::Result<bool> {
-        let mut offset = offset as libc::loff_t;
-        let request = ioctl_number(IOC_WRITE, 11, std::mem::size_of::<libc::loff_t>());
-        let result = unsafe { libc::ioctl(self.raw.as_raw_fd(), request, &mut offset) };
-        if result < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(result == 1)
-        }
-    }
-
-    pub fn write_eraseblock(&self, offset: u64, expected: &[u8]) -> io::Result<()> {
-        if expected.len() as u64 != self.erase_size {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Write length does not match the eraseblock size",
-            ));
-        }
-        self.write_all_at(offset, expected).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("mtdblock write at offset 0x{offset:x} failed: {error}"),
-            )
-        })?;
-        // The block device caches one eraseblock; fsync commits it before raw readback.
-        self.block.sync_all().map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("mtdblock flush at offset 0x{offset:x} failed: {error}"),
-            )
-        })?;
-
-        let mut actual = vec![0u8; expected.len()];
-        self.read_exact_at(offset, &mut actual).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("Readback at partition offset 0x{offset:x} failed: {error}"),
-            )
-        })?;
-        if actual != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "MTD readback differs from the written data",
-            ));
-        }
-        Ok(())
-    }
-}
-
-pub fn open_writable_devices(partitions: &[Partition]) -> Vec<MtdDevice> {
-    partitions
-        .iter()
-        .filter(|partition| partition.offset.is_some())
-        .filter_map(|partition| MtdDevice::open(partition.clone()).ok())
-        .collect()
-}
-
-pub fn find_boot_partition(partitions: &[Partition]) -> Option<&Partition> {
-    partitions
-        .iter()
-        .filter(|partition| partition.offset == Some(0) && partition.size >= partition.erase_size)
-        .min_by_key(|partition| partition.index)
-}
-
-/// Prefer the lowest-index partition when multiple devices cover the first PEB.
-pub fn find_boot_device(devices: &[MtdDevice]) -> Option<usize> {
-    devices
-        .iter()
-        .enumerate()
-        .filter(|(_, device)| {
-            device.partition.offset == Some(0) && device.partition.size >= device.erase_size
-        })
-        .min_by_key(|(_, device)| device.partition.index)
-        .map(|(index, _)| index)
-}
-
-fn covering_device(devices: &[MtdDevice], physical_offset: u64, erase_size: u64) -> Option<usize> {
-    devices
-        .iter()
-        .enumerate()
-        .filter(|(_, device)| {
-            let Some(start) = device.partition.offset else {
-                return false;
-            };
-            let relative = physical_offset.saturating_sub(start);
-            start <= physical_offset
-                && relative.is_multiple_of(erase_size)
-                && relative + erase_size <= device.partition.size
-                && device.erase_size == erase_size
-        })
-        .max_by_key(|(_, device)| device.partition.size)
-        .map(|(index, _)| index)
-}
-
-/// BL2 scans forward from 0x20000, so the first continuous good run wins.
-pub fn find_earliest_good_run(
-    devices: &[MtdDevice],
-    required_blocks: usize,
-    erase_size: u64,
-) -> io::Result<Vec<BlockTarget>> {
-    if required_blocks == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Required PEB count is zero",
-        ));
-    }
-    let max_end = devices
-        .iter()
-        .filter_map(|device| {
-            device
-                .partition
-                .offset
-                .map(|start| start + device.partition.size)
-        })
-        .max()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No writable physical MTD range"))?;
-
-    let mut run = Vec::new();
-    let mut physical = erase_size;
-    while physical + erase_size <= max_end {
-        let Some(device_index) = covering_device(devices, physical, erase_size) else {
-            run.clear();
-            physical += erase_size;
-            continue;
-        };
-        let device = &devices[device_index];
-        let relative = physical - device.partition.offset.unwrap();
-        match device.is_bad(relative) {
-            Ok(false) => run.push(BlockTarget {
-                device_index,
-                relative_offset: relative,
-                physical_offset: physical,
-            }),
-            Ok(true) | Err(_) => run.clear(),
-        }
-        if run.len() == required_blocks {
-            return Ok(run);
-        }
-        physical += erase_size;
-    }
-
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("No writable range with {required_blocks} consecutive good blocks"),
-    ))
 }

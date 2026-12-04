@@ -3,8 +3,8 @@
 version = 4
 
 [[package]]
-name = "an758x-stock2ubi"
-version = "0.1.14"
+name = "zx279133-stock2ubi"
+version = "0.1.0"
 dependencies = [
  "axum",
  "libc",
